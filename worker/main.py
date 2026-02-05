@@ -213,7 +213,7 @@ def download_reglib_json(storage_prefix: str, filename: str) -> Dict[str, Any]:
         raise RuntimeError(f"Failed to parse JSON reglib file {storage_prefix}/{filename}: {e}")
 
 
-def checklist_json_to_text(obj: Dict[str, Any]) -> str:
+def checklist_json_to_text(obj: Dict[str, Any], org_types: Optional[List[str]] = None) -> str:
     """
     Convert checklist.json structure to plain text lines for the LLM.
 
@@ -225,9 +225,69 @@ def checklist_json_to_text(obj: Dict[str, Any]) -> str:
     if not isinstance(items, list):
         return ""
 
+    # Normalize org types for filtering
+    org_norm: List[str] = []
+    if isinstance(org_types, list):
+        for o in org_types:
+            if not o:
+                continue
+            s = str(o).strip().lower().replace("_", "-").replace(" ", "-")
+            if s:
+                org_norm.append(s)
+
+    def _extract_org_list(val: Any) -> List[str]:
+        if val is None:
+            return []
+        if isinstance(val, dict):
+            # Try nested keys
+            for k in ("org_types", "org_type", "organization_types", "applies_to", "applicable_to"):
+                if k in val:
+                    return _extract_org_list(val.get(k))
+            return []
+        if isinstance(val, list):
+            out = []
+            for x in val:
+                if x is None:
+                    continue
+                s = str(x).strip().lower().replace("_", "-").replace(" ", "-")
+                if s:
+                    out.append(s)
+            return out
+        if isinstance(val, str):
+            parts = [p.strip() for p in val.replace(";", ",").split(",")]
+            return [p.lower().replace("_", "-").replace(" ", "-") for p in parts if p]
+        return []
+
+    def _org_match(allowed: List[str], blocked: List[str]) -> bool:
+        # If no org filtering requested, include all
+        if not org_norm:
+            return True
+        allowed_set = set([a for a in allowed if a])
+        blocked_set = set([b for b in blocked if b])
+        if blocked_set and any(o in blocked_set for o in org_norm):
+            return False
+        if not allowed_set:
+            return True
+        if "all" in allowed_set or "any" in allowed_set:
+            return True
+        return any(o in allowed_set for o in org_norm)
+
     lines: List[str] = []
     for it in items:
         if not isinstance(it, dict):
+            continue
+
+        allowed = _extract_org_list(
+            it.get("org_types")
+            or it.get("org_type")
+            or it.get("organization_types")
+            or it.get("applies_to")
+            or it.get("applicable_to")
+            or it.get("applicability")
+        )
+        blocked = _extract_org_list(it.get("not_applicable_to") or it.get("excludes"))
+
+        if not _org_match(allowed, blocked):
             continue
 
         # New format
@@ -786,10 +846,12 @@ def html_wrap(title: str, inner_table_html: str) -> str:
     <style>
       body {{ font-family: Arial, sans-serif; padding: 24px; }}
       h1 {{ font-size: 18px; margin: 0 0 16px 0; }}
+      h2 {{ font-size: 15px; margin: 16px 0 8px 0; }}
       table {{ width: 100%; border-collapse: collapse; }}
       th, td {{ border: 1px solid #ddd; padding: 8px; vertical-align: top; }}
       th {{ background: #f5f5f5; text-align: left; }}
       .small {{ color: #666; font-size: 12px; }}
+      .section {{ margin-top: 12px; }}
     </style>
   </head>
   <body>
@@ -1060,41 +1122,49 @@ def handle_chapter_compliance(job):
         # ---------
         # 1) Metadata
         # ---------
-        reg_package = job.get("reg_package") or "unknown"
+        reg_package = (job.get("reg_package") or "").strip().lower()
         reg_refs_raw = job.get("reg_refs")
 
         # reg_refs kan vara:
-        #  - dict: {"page_start":..., "page_end":..., "section_id":...}
-        #  - list: ["part-is", ...]
+        #  - dict: {"page_start":..., "page_end":..., "section_id":..., "scopes":[{package,ref}], "org_types":[...]}
+        #  - list: ["part-is", ...] (legacy)
         page_start = None
         page_end = None
         section_id = None
-        refs_list = []
+        scopes_raw: List[Any] = []
+        org_types: List[str] = []
 
         if isinstance(reg_refs_raw, dict):
             page_start = reg_refs_raw.get("page_start")
             page_end = reg_refs_raw.get("page_end")
             section_id = reg_refs_raw.get("section_id")
 
-            # stöd om refs råkar ligga i en nyckel i dict
-            maybe_refs = (
-                reg_refs_raw.get("refs")
+            # stöd om scopes/refs råkar ligga i en nyckel i dict
+            maybe_scopes = (
+                reg_refs_raw.get("scopes")
+                or reg_refs_raw.get("refs")
                 or reg_refs_raw.get("items")
                 or reg_refs_raw.get("reg_refs")
             )
-            if isinstance(maybe_refs, list):
-                refs_list = [str(x).strip().lower() for x in maybe_refs if str(x).strip()]
+            if isinstance(maybe_scopes, list):
+                scopes_raw = maybe_scopes
+
+            ot = reg_refs_raw.get("org_types") or reg_refs_raw.get("org_type") or []
+            if isinstance(ot, list):
+                org_types = [str(x).strip().lower() for x in ot if str(x).strip()]
+            elif isinstance(ot, str):
+                org_types = [ot.strip().lower()] if ot.strip() else []
 
         elif isinstance(reg_refs_raw, list):
-            # nya formatet: ["part-is", ...]
-            refs_list = [str(x).strip().lower() for x in reg_refs_raw if str(x).strip()]
+            # legacy format: ["part-is", ...]
+            scopes_raw = reg_refs_raw
 
         elif reg_refs_raw is None:
-            refs_list = []
+            scopes_raw = []
         else:
             # om någon råkar skicka en sträng
             s = str(reg_refs_raw).strip()
-            refs_list = [s.lower()] if s else []
+            scopes_raw = [s] if s else []
 
         manual_path = job.get("manual_path")
         owner_id = job.get("owner_id")
@@ -1116,6 +1186,29 @@ def handle_chapter_compliance(job):
 
             if page_start_i <= 0 or page_end_i <= 0 or page_end_i < page_start_i:
                 raise RuntimeError("Invalid page range (page_start/page_end)")
+
+        # Normalize scopes (preserve order)
+        def _norm_scope(x: Any) -> Optional[Dict[str, Any]]:
+            if isinstance(x, dict):
+                pkg = (x.get("package") or reg_package or "").strip().lower()
+                ref = (x.get("ref") or x.get("reference") or x.get("id") or "").strip().lower()
+                ver = (x.get("version") or "").strip().lower()
+            else:
+                pkg = (reg_package or "").strip().lower()
+                ref = (str(x) if x is not None else "").strip().lower()
+                ver = ""
+            if not pkg or not ref:
+                return None
+            return {"package": pkg, "ref": ref, "version": ver or "latest"}
+
+        scopes: List[Dict[str, Any]] = []
+        for s in scopes_raw:
+            ns = _norm_scope(s)
+            if ns:
+                scopes.append(ns)
+
+        if not scopes:
+            raise RuntimeError("No compliance scopes provided (reg_refs.scopes or reg_refs list)")
 
         # Om du vill kräva page range (som innan), slå på detta:
         # if page_start_i is None or page_end_i is None:
@@ -1180,68 +1273,80 @@ def handle_chapter_compliance(job):
             })
 
         # ---------
-        # 5) OpenAI: skapa report-json (table + results)
+        # 5) OpenAI: skapa report-json (table + results) per scope
         # ---------
-        title = f"Chapter compliance — {reg_package} (pages {page_start_i}-{page_end_i})"
+        def _resolve_reg_set(pkg: str, ref: str, version: str) -> Dict[str, Any]:
+            if version and version != "latest":
+                q = sb.table("reg_sets").select("*").eq("package", pkg).eq("ref", ref).eq("version", version).single()
+            else:
+                q = sb.table("reg_sets").select("*").eq("package", pkg).eq("ref", ref).eq("is_latest", True).single()
+            res = q.execute()
+            row = getattr(res, "data", None) if not isinstance(res, dict) else res.get("data")
+            if not row:
+                raise RuntimeError(f"Reg set not found: package={pkg} ref={ref} version={version or 'latest'}")
+            return row
 
-        system_prompt = (
-            "You are an aviation compliance auditor for a SaaS platform.\n"
-            "Analyze ONLY the provided MANUAL evidence for the selected chapter.\n"
-            "Return ONLY valid JSON with keys: short_summary, html_body, results.\n\n"
-            "html_body MUST be a <table> with <thead> and <tbody>.\n"
-            "Columns: Reference | Requirement | Status | Evidence | Notes\n"
-            "Evidence must cite evidence ids like [E1], [E2].\n\n"
-            "Status must be one of: compliant, partial, missing, needs_review, not_applicable.\n"
-            "Be conservative: if unclear, choose needs_review.\n"
-        )
+        html_sections: List[str] = []
+        combined_results: List[Dict[str, Any]] = []
+        summary_lines: List[str] = []
 
-        # Kompakt input till modellen
-        checklist_hint = (
-            f"Regulation focus: {reg_package}\n"
-            "Create a small checklist of the most relevant requirements for this chapter (max 12 rows).\n"
-            "Do NOT invent operator-specific facts. Base statuses only on evidence.\n"
-        )
+        for idx, sc in enumerate(scopes, start=1):
+            pkg = sc["package"]
+            ref = sc["ref"]
+            ver = sc.get("version") or "latest"
 
-        user_payload = {
-            "title": title,
-            "checklist_hint": checklist_hint,
-            "evidence": evidence
-        }
+            rs = _resolve_reg_set(pkg, ref, ver)
+            prefix = rs.get("storage_prefix") or ""
+            checklist_json_path = rs.get("checklist_path") or "checklist.json"
 
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": json.dumps(user_payload)}
-        ]
+            chk_obj = download_reglib_json(prefix, checklist_json_path)
+            checklist_text = checklist_json_to_text(chk_obj, org_types)
+            if not checklist_text.strip():
+                checklist_text = "N/A: No applicable checklist items for selected org types."
 
-        data = _openai_call_json(messages)
+            scope_label = f"{pkg.upper()} / {ref.upper()}"
+            title = f"Chapter compliance — {scope_label} (pages {page_start_i}-{page_end_i})"
 
-        short_summary = (data.get("short_summary") or "").strip()
-        html_body = (data.get("html_body") or "").strip()
-        results = data.get("results") or []
+            short_summary, html_body, results = openai_reduce(title, checklist_text, evidence)
 
-        if not isinstance(html_body, str) or not html_body.lower().startswith("<table"):
-            raise RuntimeError("AI did not return an HTML table in html_body")
+            if short_summary:
+                summary_lines.append(f"{scope_label}: {short_summary}")
 
-        if not isinstance(results, list):
-            results = []
+            html_sections.append(
+                f"<div class='section'>"
+                f"<h2>{scope_label}</h2>"
+                f"<div class='small'>Org types: {', '.join(org_types) if org_types else 'All'}</div>"
+                f"{html_body}"
+                f"</div>"
+            )
 
+            if isinstance(results, list):
+                for r in results:
+                    if isinstance(r, dict):
+                        r.setdefault("regulation", scope_label)
+                        r.setdefault("scope", scope_label)
+                        combined_results.append(r)
+
+        report_title = f"Chapter compliance — {len(scopes)} scopes (pages {page_start_i}-{page_end_i})"
         report_json = {
             "meta": {
                 "job_id": job_id,
-                "title": title,
-                "reg_package": reg_package,
+                "title": report_title,
+                "reg_scopes": scopes,
+                "org_types": org_types,
                 "section_id": section_id,
                 "page_start": page_start_i,
                 "page_end": page_end_i,
                 "generated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             },
-            "results": results,
+            "results": combined_results,
         }
 
         # ---------
         # 6) Generera PDF report + upload (samma mönster som din befintliga pipeline)
         # ---------
-        full_html = html_wrap(title, html_body)
+        combined_html = "\n".join(html_sections)
+        full_html = html_wrap(report_title, combined_html)
         pdf_report_bytes = HTML(string=full_html).write_pdf()
 
         report_path = f"u/{owner_id}/jobs/{job_id}/report.pdf"
@@ -1257,7 +1362,7 @@ def handle_chapter_compliance(job):
             "status": "done",
             "report_path": report_path,
             "report_signed_url": report_url,
-            "short_summary": short_summary,
+            "short_summary": " | ".join(summary_lines) if summary_lines else None,
             "report_json": report_json,
             # du kan välja att spara evidence_index senare; lämnar tomt nu
         }).eq("id", job_id).execute()
