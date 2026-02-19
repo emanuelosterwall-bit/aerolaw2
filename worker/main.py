@@ -405,6 +405,31 @@ def extract_pdf_text(pdf_bytes: bytes, max_pages: int = 2000, max_chars: int = 2
     doc.close()
     return "\n".join(parts)
 
+def extract_pdf_text_range(pdf_bytes: bytes, page_start: int, page_end: int, max_chars: int = 200_000) -> str:
+    """
+    Extract text from a specific page range (1-based, inclusive).
+    """
+    doc = fitz.open(stream=pdf_bytes, filetype="pdf")
+    total_pages = len(doc)
+    start = max(1, page_start)
+    end = max(start, page_end)
+    start_idx = min(start - 1, total_pages - 1)
+    end_idx = min(end - 1, total_pages - 1)
+
+    parts = []
+    total = 0
+    for i in range(start_idx, end_idx + 1):
+        txt = doc[i].get_text("text") or ""
+        if not txt.strip():
+            continue
+        if total + len(txt) > max_chars:
+            txt = txt[: max(0, max_chars - total)]
+        parts.append(txt)
+        total += len(txt)
+        if total >= max_chars:
+            break
+    doc.close()
+    return "\n".join(parts)
 
 def truncate(s: str, max_chars: int, label: str) -> str:
     if not s:
@@ -969,6 +994,31 @@ def handle_manual_ingest(job: Dict[str, Any]):
 @app.get("/health")
 def health():
     return {"ok": True, "model": OPENAI_MODEL, "web_enrichment": WEB_ENRICHMENT, "whitelist": WHITELIST_DOMAINS}
+
+@app.post("/extract-section-text")
+def extract_section_text(payload: dict, req: Request):
+    require_worker_secret(req)
+
+    manual_path = payload.get("manual_path")
+    page_start = payload.get("page_start")
+    page_end = payload.get("page_end")
+
+    if not manual_path or not page_start or not page_end:
+        raise HTTPException(400, "manual_path, page_start, and page_end required")
+
+    try:
+        page_start_i = int(page_start)
+        page_end_i = int(page_end)
+    except Exception:
+        raise HTTPException(400, "page_start/page_end must be integers")
+
+    if page_start_i <= 0 or page_end_i <= 0:
+        raise HTTPException(400, "page_start/page_end must be positive")
+
+    pdf_bytes = download_from_supabase("manuals", manual_path)
+    text = extract_pdf_text_range(pdf_bytes, page_start_i, page_end_i, max_chars=160_000)
+
+    return {"ok": True, "text": text}
 
 
 @app.post("/run-job")
